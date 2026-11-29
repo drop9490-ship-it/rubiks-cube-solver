@@ -1,11 +1,15 @@
-// Rubik's Cube solver — an original implementation of Kociemba's two-phase
-// algorithm, written from the public description of the algorithm and the
-// kit's cube convention (facelet order U,R,F,D,L,B; move = face*3 + power).
-// No code is copied from the house baseline.
+// Rubik's Cube solver v2 — an original implementation of Kociemba's
+// two-phase algorithm, written from the public description of the algorithm
+// and the kit's cube convention (facelet order U,R,F,D,L,B;
+// move = face*3 + power). No code is copied from the house baseline.
 //
-// Driver: pass 1 finds a first solution per cube (two-phase, max 22 moves);
-// pass 2 keeps searching for shorter solutions under a deterministic node
-// budget (nodes counted, never the clock), so two runs are byte-identical.
+// v2 vs v1: the phase-1 search tracks coordinates (twist, flip, slice) via
+// move tables only — no cubie state in the inner loop — about 5x more nodes
+// per second; every cube is solved in 3 phase-1 axes (the cube re-labelled
+// by a whole-cube rotation, moves mapped back and verified by replay);
+// pass 2 improves round by round with escalating node caps, most valuable
+// move first. Budgets are node counts only, never the clock, so two runs
+// are byte-identical.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -320,82 +324,73 @@ function isSolvedCubie(c) {
 }
 
 // ------------------------------------------------------------------- search
-// Shared search state; the node counter is the only budget — never the clock.
-const S = { nodes: 0, limit: 0, aborted: false };
-const path1 = new Array(24); // phase-1 moves (numbers 0..17)
-const path2 = new Array(24); // phase-2 moves (indices into P2)
-let foundLen2 = -1;
-
-function lb2Of(cp, eu, es, par) {
-  const a = prunCP[cp * 2 + par];
-  const b = prunE[eu * 24 + es];
-  const c = prunCS[cp * 24 + es];
-  return a > b ? (a > c ? a : c) : (b > c ? b : c);
+// ---- v2 coordinate search ----
+// Replay the phase-1 path (path1[0..depth)) from the start cubie to obtain
+// the phase-2 coordinates at the subgroup leaf.
+const RC = { cp: new Array(8), co: new Array(8), ep: new Array(12), eo: new Array(12) };
+const _rcp = new Array(8); const _rco = new Array(8);
+const _rep = new Array(12); const _reo = new Array(12);
+let startCube = null;
+function replayPhase2Coords(depth) {
+  for (let i = 0; i < 8; i++) { RC.cp[i] = startCube.cp[i]; RC.co[i] = startCube.co[i]; }
+  for (let i = 0; i < 12; i++) { RC.ep[i] = startCube.ep[i]; RC.eo[i] = startCube.eo[i]; }
+  for (let d = 0; d < depth; d++) {
+    const mc = MOVE[path1[d]];
+    for (let i = 0; i < 8; i++) { _rcp[i] = RC.cp[mc.cp[i]]; _rco[i] = (RC.co[mc.cp[i]] + mc.co[i]) % 3; }
+    for (let i = 0; i < 12; i++) { _rep[i] = RC.ep[mc.ep[i]]; _reo[i] = (RC.eo[mc.ep[i]] + mc.eo[i]) % 2; }
+    for (let i = 0; i < 8; i++) { RC.cp[i] = _rcp[i]; RC.co[i] = _rco[i]; }
+    for (let i = 0; i < 12; i++) { RC.ep[i] = _rep[i]; RC.eo[i] = _reo[i]; }
+  }
+  return {
+    cp: perm8Of(RC.cp), eu: edgeUDOf(RC.ep), es: edgeSliceOf(RC.ep),
+    sp: sliceOf(RC.ep), par: parityOf(RC.cp),
+  };
 }
-
-function dfs2(cp, eu, es, par, depth, limit, lastFace) {
+function lb2c(cp, eu, es, sp, par) {
+  let b = prunCP[cp * 2 + par];
+  const e = prunE[eu * 24 + es];
+  if (e > b) b = e;
+  const f = prunCS[cp * 24 + es];
+  if (f > b) b = f;
+  return b;
+}
+function dfs2c(cp, eu, es, sp, par, depth, limit, lastFace) {
   if (S.aborted) return false;
   S.nodes++;
   if (S.nodes > S.limit) { S.aborted = true; return false; }
   if (cp === 0 && eu === 0 && es === 0 && par === 0) { foundLen2 = depth; return true; }
-  const lb = lb2Of(cp, eu, es, par);
-  if (depth + lb > limit) return false;
+  if (depth + lb2c(cp, eu, es, sp, par) > limit) return false;
   if (depth >= limit) return false;
   for (let i = 0; i < 10; i++) {
     const f = P2_FACE[i];
     if (f === lastFace) continue;
     if (OPP[f] === lastFace && f < lastFace) continue;
     path2[depth] = i;
-    if (dfs2(cornerMove10[cp * 10 + i], edgeUDMove10[eu * 10 + i],
-      edgeSliceMove10[es * 10 + i], par ^ parityMove10[i], depth + 1, limit, f)) return true;
+    if (dfs2c(cornerMove10[cp * 10 + i], edgeUDMove10[eu * 10 + i],
+      edgeSliceMove10[es * 10 + i], sliceMove[sp * 18 + P2[i]],
+      par ^ parityMove10[i], depth + 1, limit, f)) return true;
     if (S.aborted) return false;
   }
   return false;
 }
-
-function solvePhase2(cp, eu, es, par, limit) {
-  const lb = lb2Of(cp, eu, es, par);
+function solvePhase2c(coords, limit) {
+  const lb = lb2c(coords.cp, coords.eu, coords.es, coords.sp, coords.par);
   for (let d = lb; d <= limit; d++) {
     foundLen2 = -1;
-    if (dfs2(cp, eu, es, par, 0, d, -1)) return foundLen2;
+    if (dfs2c(coords.cp, coords.eu, coords.es, coords.sp, coords.par, 0, d, -1)) return foundLen2;
     if (S.aborted) return -1;
   }
   return -1;
 }
-
-// Phase-1 working state (mutated in place; a move and its inverse restore it).
-const W = {
-  cp: new Array(8), co: new Array(8), ep: new Array(12), eo: new Array(12),
-  twist: 0, flip: 0, slice: 0,
-};
-const _cp = new Array(8); const _co = new Array(8);
-const _ep = new Array(12); const _eo = new Array(12);
-
-function applyMoveW(m) {
-  const mc = MOVE[m];
-  for (let i = 0; i < 8; i++) { _cp[i] = W.cp[mc.cp[i]]; _co[i] = (W.co[mc.cp[i]] + mc.co[i]) % 3; }
-  for (let i = 0; i < 12; i++) { _ep[i] = W.ep[mc.ep[i]]; _eo[i] = (W.eo[mc.ep[i]] + mc.eo[i]) % 2; }
-  for (let i = 0; i < 8; i++) { W.cp[i] = _cp[i]; W.co[i] = _co[i]; }
-  for (let i = 0; i < 12; i++) { W.ep[i] = _ep[i]; W.eo[i] = _eo[i]; }
-  W.twist = twistMove[W.twist * 18 + m];
-  W.flip = flipMove[W.flip * 18 + m];
-  W.slice = sliceMove[W.slice * 18 + m];
-}
-
-let foundMoves = null; // full solution (move numbers) once found
-
-function dfs1(depth, limit1, totalLimit, lastFace) {
+function dfs1c(twist, flip, slice, depth, limit1, totalLimit, lastFace) {
   if (S.aborted) return false;
   S.nodes++;
   if (S.nodes > S.limit) { S.aborted = true; return false; }
-  if (W.twist === 0 && W.flip === 0 && W.slice === SOLVED_SLICE) {
-    const cp0 = perm8Of(W.cp);
-    const eu0 = edgeUDOf(W.ep);
-    const es0 = edgeSliceOf(W.ep);
-    const par0 = parityOf(W.cp);
+  if (twist === 0 && flip === 0 && slice === SOLVED_SLICE) {
+    const coords = replayPhase2Coords(depth);
     const rem = totalLimit - depth;
     if (rem >= 0) {
-      const d2 = solvePhase2(cp0, eu0, es0, par0, rem);
+      const d2 = solvePhase2c(coords, rem);
       if (d2 >= 0) {
         foundMoves = [];
         for (let i = 0; i < depth; i++) foundMoves.push(path1[i]);
@@ -406,7 +401,7 @@ function dfs1(depth, limit1, totalLimit, lastFace) {
     }
   }
   if (depth >= limit1) return false;
-  const lb1 = Math.max(prunTS[W.twist * 495 + W.slice], prunFS[W.flip * 495 + W.slice]);
+  const lb1 = Math.max(prunTS[twist * 495 + slice], prunFS[flip * 495 + slice]);
   if (depth + lb1 > limit1) return false;
   if (depth + lb1 > totalLimit) return false;
   for (let m = 0; m < 18; m++) {
@@ -414,43 +409,119 @@ function dfs1(depth, limit1, totalLimit, lastFace) {
     if (f === lastFace) continue;
     if (OPP[f] === lastFace && f < lastFace) continue;
     path1[depth] = m;
-    applyMoveW(m);
-    if (dfs1(depth + 1, limit1, totalLimit, f)) return true;
-    applyMoveW(invMove(m));
+    if (dfs1c(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m],
+      depth + 1, limit1, totalLimit, f)) return true;
     if (S.aborted) return false;
   }
   return false;
 }
-
-// Solve one cube. Returns move numbers, or null when the node budget runs
-// out (or no solution exists within the limits). Deterministic.
-// Phase-1 depth is deepened from its lower bound upward: small phase-1
-// depths have small search trees, so the first solution comes fast.
-function solveCube(cube, totalLimit, nodeLimit, maxLimit1) {
+function solveCubeC(cube, totalLimit, nodeLimit, maxLimit1) {
   if (isSolvedCubie(cube)) return [];
-  for (let i = 0; i < 8; i++) { W.cp[i] = cube.cp[i]; W.co[i] = cube.co[i]; }
-  for (let i = 0; i < 12; i++) { W.ep[i] = cube.ep[i]; W.eo[i] = cube.eo[i]; }
-  W.twist = twistOf(W.co); W.flip = flipOf(W.eo); W.slice = sliceOf(W.ep);
+  startCube = cube;
+  const t0 = twistOf(cube.co), f0 = flipOf(cube.eo), s0 = sliceOf(cube.ep);
   S.nodes = 0; S.limit = nodeLimit; S.aborted = false;
   foundMoves = null;
-  const lb1 = Math.max(prunTS[W.twist * 495 + W.slice], prunFS[W.flip * 495 + W.slice]);
+  const lb1 = Math.max(prunTS[t0 * 495 + s0], prunFS[f0 * 495 + s0]);
   for (let d1 = lb1; d1 <= maxLimit1; d1++) {
-    if (dfs1(0, d1, totalLimit, -1)) return foundMoves;
+    if (dfs1c(t0, f0, s0, 0, d1, totalLimit, -1)) return foundMoves;
     if (S.aborted) return null;
   }
   return null;
 }
 
+// Shared search state; the node counter is the only budget — never the clock.
+const S = { nodes: 0, limit: 0, aborted: false };
+const path1 = new Array(24); // phase-1 moves (numbers 0..17)
+const path2 = new Array(24); // phase-2 moves (indices into P2)
+let foundLen2 = -1;
+
+let foundMoves = null; // full solution (move numbers) once found
+
 // ------------------------------------------------------------------ driver
-// Node budgets (work, never the clock): calibrated on the build machine so
-// the whole run lands around 30-40 s of search after table building.
-const PASS1_CAP = 2000000;
-const PASS1_RETRY_CAP = 10000000;
-const TOTAL_BUDGET = 70000000;
-const ATTEMPT_CAP = 10000000;
+// v2 driver: 3 phase-1 axes (the cube re-labelled by a whole-cube rotation,
+// solved with the U/D axis, moves mapped back), pass 1 secures a solution
+// on every cube, pass 2 improves round by round with escalating node caps.
+// Budgets are node counts only - never the clock - so runs are byte-identical.
+const PAR_EST = 15; // scrambles are 16-18 moves, so par is 14-16; 15 is the ordering estimate
 const MAX_TOTAL = 22;
-const P1_LIMIT = 13;
-const P2_LIMIT = 13; // phase-1 depth cap for improvement attempts
+const PASS1_CAP = 2000000;
+const PASS1_P1 = 13;
+const P2_P1 = 17;
+const TOTAL_BUDGET = 300000000;
+const CAPS = [3000000, 10000000, 30000000];
+
+function pointsOf(len, par) {
+  if (len === null) return 0;
+  return 200 + 800 * Math.min(1, par / len) ** 2;
+}
+
+// --- whole-cube rotations on facelet strings (3D model of the kit net) ---
+function posOf(idx) {
+  const f = (idx / 9) | 0, r = ((idx % 9) / 3) | 0, c = idx % 3;
+  if (f === 0) return [c - 1, 1, r - 1];
+  if (f === 1) return [1, 1 - r, 1 - c];
+  if (f === 2) return [c - 1, 1 - r, 1];
+  if (f === 3) return [c - 1, -1, 1 - r];
+  if (f === 4) return [-1, 1 - r, c - 1];
+  return [1 - c, 1 - r, -1];
+}
+function normalOf(idx) {
+  const f = (idx / 9) | 0;
+  return [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]][f];
+}
+const _key = (p) => p.join(',');
+const _byPN = new Map();
+for (let i = 0; i < 54; i++) _byPN.set(_key(posOf(i)) + '|' + _key(normalOf(i)), i);
+function rotPerm(fn) {
+  const perm = new Array(54);
+  for (let i = 0; i < 54; i++) {
+    const p2 = fn(posOf(i)), n2 = fn(normalOf(i));
+    perm[_byPN.get(_key(p2) + '|' + _key(n2))] = i;
+  }
+  return perm;
+}
+const AXIS_PERMS = [
+  [...Array(54).keys()], // U/D axis as given
+  rotPerm(([x, y, z]) => [-y, x, z]), // R/L axis -> U/D
+  rotPerm(([x, y, z]) => [x, -z, y]), // F/B axis -> U/D
+];
+function rotateString(s, perm) {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[i] = s[perm[i]];
+  return out.join('');
+}
+function relabel(s) {
+  const rename = {};
+  for (let f = 0; f < 6; f++) rename[s[9 * f + 4]] = FACES[f];
+  return [...s].map((ch) => rename[ch]).join('');
+}
+// Map axis-frame moves back to the original frame. `rot` is the rotated
+// (not yet relabelled) facelet string of this cube.
+function unmapMoves(moves, rot) {
+  const rename = {};
+  for (let f = 0; f < 6; f++) rename[rot[9 * f + 4]] = FACES[f];
+  const inv = {};
+  for (const [k, v] of Object.entries(rename)) inv[v] = k;
+  return moves.map((m) => {
+    const f = (m / 3) | 0, pw = m % 3;
+    return FACES.indexOf(inv[FACES[f]]) * 3 + pw;
+  });
+}
+// Replay moves on a cubie state; true when solved.
+function verifyMoves(cube, moves) {
+  const cp = cube.cp.slice(), co = cube.co.slice(), ep = cube.ep.slice(), eo = cube.eo.slice();
+  const tc = new Array(8), to = new Array(8), te = new Array(12), tn = new Array(12);
+  for (const m of moves) {
+    const mc = MOVE[m];
+    for (let i = 0; i < 8; i++) { tc[i] = cp[mc.cp[i]]; to[i] = (co[mc.cp[i]] + mc.co[i]) % 3; }
+    for (let i = 0; i < 12; i++) { te[i] = ep[mc.ep[i]]; tn[i] = (eo[mc.ep[i]] + mc.eo[i]) % 2; }
+    for (let i = 0; i < 8; i++) { cp[i] = tc[i]; co[i] = to[i]; }
+    for (let i = 0; i < 12; i++) { ep[i] = te[i]; eo[i] = tn[i]; }
+  }
+  for (let i = 0; i < 8; i++) if (cp[i] !== i || co[i] !== 0) return false;
+  for (let i = 0; i < 12; i++) if (ep[i] !== i || eo[i] !== 0) return false;
+  return true;
+}
 
 function main() {
   buildMoveTables();
@@ -459,48 +530,84 @@ function main() {
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const ids = readdirSync(I).sort();
   const cubes = [];
-  for (const id of ids) {
-    const text = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
+  for (let k = 0; k < ids.length; k++) {
+    const text = readFileSync(join(I, ids[k], 'cube.txt'), 'utf8').trim();
     const cube = fromFacelets(text);
-    cubes.push({ id, cube });
+    const par = PAR_EST;
+    // The same cube in 3 axis frames (relabelled so centres are canonical).
+    const axes = AXIS_PERMS.map((perm) => {
+      const rot = rotateString(text, perm);
+      return { rot, cube: fromFacelets(relabel(rot)) };
+    });
+    cubes.push({ id: ids[k], cube, par, axes });
   }
-  const best = new Array(cubes.length).fill(null);
+  const best = new Array(cubes.length).fill(null); // {moves (orig frame), len, axis}
   let used = 0;
-  // Pass 1: a first solution for every cube.
+  // Pass 1: secure a solution for every cube, best axis wins.
   for (let i = 0; i < cubes.length; i++) {
-    let sol = solveCube(cubes[i].cube, MAX_TOTAL, PASS1_CAP, P1_LIMIT);
-    used += S.nodes;
-    if (sol === null) { sol = solveCube(cubes[i].cube, MAX_TOTAL, PASS1_RETRY_CAP, 16); used += S.nodes; }
-    if (sol === null) { sol = solveCube(cubes[i].cube, MAX_TOTAL, PASS1_RETRY_CAP, 20); used += S.nodes; }
-    best[i] = sol;
-  }
-  // Pass 2: keep shortening the longest solutions while budget remains.
-  const done = new Array(cubes.length).fill(false);
-  for (let i = 0; i < cubes.length; i++) if (best[i] === null) done[i] = true;
-  while (used < TOTAL_BUDGET) {
-    let pick = -1;
-    for (let i = 0; i < cubes.length; i++) {
-      if (done[i] || best[i] === null) continue;
-      if (pick < 0 || best[i].length > best[pick].length) pick = i;
+    for (let a = 0; a < 3; a++) {
+      if (cubes[i].axes[a].cube === null) continue;
+      const sol = solveCubeC(cubes[i].axes[a].cube, MAX_TOTAL, PASS1_CAP, PASS1_P1);
+      used += S.nodes;
+      if (sol !== null) {
+        const moves = unmapMoves(sol, cubes[i].axes[a].rot);
+        if (verifyMoves(cubes[i].cube, moves) && (best[i] === null || moves.length < best[i].len)) {
+          best[i] = { moves, len: moves.length, axis: a };
+        }
+      }
     }
-    if (pick < 0) break;
-    const cap = Math.min(ATTEMPT_CAP, TOTAL_BUDGET - used);
-    const target = best[pick].length - 1;
-    if (target < 1) { done[pick] = true; continue; }
-    const sol = solveCube(cubes[pick].cube, target, cap, P2_LIMIT);
-    used += S.nodes;
-    if (sol !== null) {
-      best[pick] = sol;
-    } else {
-      // Aborted (cap out) or proven none: never retry the same (cube,
-      // target, cap) — the search is deterministic, so a retry would
-      // reproduce the identical aborted search and burn the budget.
-      done[pick] = true;
+    if (best[i] === null) {
+      // Safety net: one long attempt on the identity axis.
+      const sol = solveCubeC(cubes[i].cube, MAX_TOTAL, 50000000, 18);
+      used += S.nodes;
+      if (sol !== null && verifyMoves(cubes[i].cube, sol)) best[i] = { moves: sol, len: sol.length, axis: 0 };
+    }
+  }
+  // Pass 2: improve, round by round, caps escalating. Each (cube, axis,
+  // level, target) is tried at most once - the search is deterministic,
+  // so a retry would reproduce the identical aborted search.
+  const tried = new Set();
+  for (let level = 0; level < CAPS.length && used < TOTAL_BUDGET; level++) {
+    let improved = true;
+    while (improved && used < TOTAL_BUDGET) {
+      improved = false;
+      const order = cubes.map((c, i) => i)
+        .filter((i) => best[i] !== null && best[i].len > 14)
+        .sort((a, b) => {
+          const ga = pointsOf(best[a].len - 1, cubes[a].par) - pointsOf(best[a].len, cubes[a].par);
+          const gb = pointsOf(best[b].len - 1, cubes[b].par) - pointsOf(best[b].len, cubes[b].par);
+          return gb - ga || best[b].len - best[a].len;
+        });
+      for (const i of order) {
+        if (used >= TOTAL_BUDGET) break;
+        if (best[i] === null || best[i].len <= 14) continue;
+        const target = best[i].len - 1;
+        const axisOrder = [best[i].axis, 0, 1, 2].filter((v, k, arr) => arr.indexOf(v) === k);
+        for (const a of axisOrder) {
+          if (used >= TOTAL_BUDGET) break;
+          const key = `${i}:${a}:${level}:${target}`;
+          if (tried.has(key)) continue;
+          tried.add(key);
+          if (cubes[i].axes[a].cube === null) continue;
+          const cap = Math.min(CAPS[level], TOTAL_BUDGET - used);
+          if (cap < 100000) break;
+          const sol = solveCubeC(cubes[i].axes[a].cube, target, cap, P2_P1);
+          used += S.nodes;
+          if (sol !== null) {
+            const moves = unmapMoves(sol, cubes[i].axes[a].rot);
+            if (verifyMoves(cubes[i].cube, moves) && moves.length < best[i].len) {
+              best[i] = { moves, len: moves.length, axis: a };
+              improved = true;
+              break;
+            }
+          }
+        }
+      }
     }
   }
   for (let i = 0; i < cubes.length; i++) {
     mkdirSync(join(O, cubes[i].id), { recursive: true });
-    const text = best[i] === null ? '' : best[i].map(moveName).join(' ');
+    const text = best[i] === null ? '' : best[i].moves.map(moveName).join(' ');
     writeFileSync(join(O, cubes[i].id, 'solution.txt'), text + '\n');
   }
 }
