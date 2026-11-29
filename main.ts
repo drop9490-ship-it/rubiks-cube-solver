@@ -1,15 +1,15 @@
-// Rubik's Cube solver v2 — an original implementation of Kociemba's
+// Rubik's Cube solver v3 — an original implementation of Kociemba's
 // two-phase algorithm, written from the public description of the algorithm
 // and the kit's cube convention (facelet order U,R,F,D,L,B;
 // move = face*3 + power). No code is copied from the house baseline.
 //
-// v2 vs v1: the phase-1 search tracks coordinates (twist, flip, slice) via
-// move tables only — no cubie state in the inner loop — about 5x more nodes
-// per second; every cube is solved in 3 phase-1 axes (the cube re-labelled
-// by a whole-cube rotation, moves mapped back and verified by replay);
-// pass 2 improves round by round with escalating node caps, most valuable
-// move first. Budgets are node counts only, never the clock, so two runs
-// are byte-identical.
+// v3 vs v2: the search core is compiled to WebAssembly (our own Rust code
+// in solver/, same tables and search as the JS v2) for speed; every cube is
+// solved in 6 views (3 axis pairs x 2 flips) and with NISS (the inverse
+// cube is solved too, its solution mapped back — a different solution
+// structure the direct search cannot reach); pass 2 improves round by
+// round with escalating node caps, most valuable move first. Budgets are
+// node counts only, never the clock, so two runs are byte-identical.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -437,24 +437,6 @@ let foundLen2 = -1;
 
 let foundMoves = null; // full solution (move numbers) once found
 
-// ------------------------------------------------------------------ driver
-// v2 driver: 3 phase-1 axes (the cube re-labelled by a whole-cube rotation,
-// solved with the U/D axis, moves mapped back), pass 1 secures a solution
-// on every cube, pass 2 improves round by round with escalating node caps.
-// Budgets are node counts only - never the clock - so runs are byte-identical.
-const PAR_EST = 15; // scrambles are 16-18 moves, so par is 14-16; 15 is the ordering estimate
-const MAX_TOTAL = 22;
-const PASS1_CAP = 2000000;
-const PASS1_P1 = 13;
-const P2_P1 = 17;
-const TOTAL_BUDGET = 300000000;
-const CAPS = [3000000, 10000000, 30000000];
-
-function pointsOf(len, par) {
-  if (len === null) return 0;
-  return 200 + 800 * Math.min(1, par / len) ** 2;
-}
-
 // --- whole-cube rotations on facelet strings (3D model of the kit net) ---
 function posOf(idx) {
   const f = (idx / 9) | 0, r = ((idx % 9) / 3) | 0, c = idx % 3;
@@ -480,11 +462,6 @@ function rotPerm(fn) {
   }
   return perm;
 }
-const AXIS_PERMS = [
-  [...Array(54).keys()], // U/D axis as given
-  rotPerm(([x, y, z]) => [-y, x, z]), // R/L axis -> U/D
-  rotPerm(([x, y, z]) => [x, -z, y]), // F/B axis -> U/D
-];
 function rotateString(s, perm) {
   const out = new Array(54);
   for (let i = 0; i < 54; i++) out[i] = s[perm[i]];
@@ -523,9 +500,92 @@ function verifyMoves(cube, moves) {
   return true;
 }
 
-function main() {
-  buildMoveTables();
-  buildPruneTables();
+// ------------------------------------------------------------------ driver
+// v3 driver: WASM search core + 6 views + NISS, pass 1 secures a solution
+// on every cube, pass 2 improves round by round with escalating node caps.
+// Budgets are node counts only - never the clock - so runs are byte-identical.
+import { fileURLToPath } from 'node:url';
+import { dirname } from 'node:path';
+
+const PAR_EST = 15; // scrambles are 16-18 moves, so par is 14-16; 15 is the ordering estimate
+const MAX_TOTAL = 22;
+const PASS1_CAP = 2000000;
+const PASS1_P1 = 13;
+const P2_P1 = 17;
+// Grader CPU does ~8M nodes/s (v2: 300M nodes in 36.9s wall), so 350M
+// nodes + ~2s table init stays under ~45s of the 60s wall.
+const TOTAL_BUDGET = 350000000;
+const CAPS = [5000000, 15000000, 50000000];
+
+function pointsOf(len, par) {
+  if (len === null) return 0;
+  return 200 + 800 * Math.min(1, par / len) ** 2;
+}
+
+// --- 6 views: 3 axis pairs x 2 flips (rotations about X and Z) ---
+const VIEW_PERMS = [
+  [...Array(54).keys()], // U/D as given
+  rotPerm(([x, y, z]) => [x, -y, -z]), // U/D flipped (D on top)
+  rotPerm(([x, y, z]) => [-y, x, z]), // R/L axis -> U/D
+  rotPerm(([x, y, z]) => [y, -x, z]), // R/L axis -> U/D, flipped
+  rotPerm(([x, y, z]) => [x, -z, y]), // F/B axis -> U/D
+  rotPerm(([x, y, z]) => [x, z, -y]), // F/B axis -> U/D, flipped
+];
+
+// --- inverse cube (NISS): invert permutation, negate orientations ---
+function inverseCubie(cube) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let i = 0; i < 8; i++) { const j = cube.cp[i]; cp[j] = i; co[j] = (3 - cube.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { const j = cube.ep[i]; ep[j] = i; eo[j] = cube.eo[i]; }
+  return { cp, co, ep, eo };
+}
+
+// --- WASM search core ---
+const __dir = dirname(fileURLToPath(import.meta.url));
+const __wasmBytes = readFileSync(join(__dir, 'solver.wasm'));
+const __wasm = await WebAssembly.instantiate(__wasmBytes, {});
+const __mem = new Uint8Array(__wasm.instance.exports.memory.buffer);
+const __IN = __mem.byteLength - 1024;
+const __OUT = __wasm.instance.exports.out_ptr();
+__wasm.instance.exports.init_tables();
+if (process.env.NO_TF) __wasm.instance.exports.set_use_tf(0);
+
+function wasmSolve(cube, total, cap, maxP1) {
+  for (let i = 0; i < 8; i++) { __mem[__IN + i] = cube.cp[i]; __mem[__IN + 8 + i] = cube.co[i]; }
+  for (let i = 0; i < 12; i++) { __mem[__IN + 16 + i] = cube.ep[i]; __mem[__IN + 28 + i] = cube.eo[i]; }
+  const len = __wasm.instance.exports.solve(__IN, total, BigInt(cap), maxP1);
+  const nodes = Number(__wasm.instance.exports.nodes_used());
+  if (len < 0) return { moves: null, nodes };
+  const moves = [];
+  for (let i = 0; i < len; i++) moves.push(__mem[__OUT + i]);
+  return { moves, nodes };
+}
+
+// Solve one cube in one view, direct + NISS; returns the shorter verified
+// solution in the ORIGINAL frame, or null. `cube` is the view-frame cube
+// (solutions are verified in the view frame, then mapped back with `rot`,
+// the view's rotated (not yet relabelled) facelet string).
+function solveView(cube, rot, total, cap, maxP1) {
+  let best = null;
+  const direct = wasmSolve(cube, total, cap, maxP1);
+  let nodes = direct.nodes;
+  if (direct.moves !== null && verifyMoves(cube, direct.moves)) {
+    best = unmapMoves(direct.moves, rot);
+  }
+  const inv = inverseCubie(cube);
+  const invSol = wasmSolve(inv, total, cap, maxP1);
+  nodes += invSol.nodes;
+  if (invSol.moves !== null) {
+    const mapped = invSol.moves.slice().reverse().map(invMove);
+    if (verifyMoves(cube, mapped)) {
+      const moves = unmapMoves(mapped, rot);
+      if (best === null || moves.length < best.length) best = moves;
+    }
+  }
+  return { moves: best, nodes };
+}
+
+async function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const ids = readdirSync(I).sort();
@@ -534,36 +594,34 @@ function main() {
     const text = readFileSync(join(I, ids[k], 'cube.txt'), 'utf8').trim();
     const cube = fromFacelets(text);
     const par = PAR_EST;
-    // The same cube in 3 axis frames (relabelled so centres are canonical).
-    const axes = AXIS_PERMS.map((perm) => {
+    // The same cube in 6 views (relabelled so centres are canonical).
+    const views = VIEW_PERMS.map((perm) => {
       const rot = rotateString(text, perm);
       return { rot, cube: fromFacelets(relabel(rot)) };
     });
-    cubes.push({ id: ids[k], cube, par, axes });
+    cubes.push({ id: ids[k], cube, par, views });
   }
-  const best = new Array(cubes.length).fill(null); // {moves (orig frame), len, axis}
+  const best = new Array(cubes.length).fill(null); // {moves (orig frame), len, view}
   let used = 0;
-  // Pass 1: secure a solution for every cube, best axis wins.
+  // Pass 1: secure a solution for every cube, best view wins.
   for (let i = 0; i < cubes.length; i++) {
-    for (let a = 0; a < 3; a++) {
-      if (cubes[i].axes[a].cube === null) continue;
-      const sol = solveCubeC(cubes[i].axes[a].cube, MAX_TOTAL, PASS1_CAP, PASS1_P1);
-      used += S.nodes;
-      if (sol !== null) {
-        const moves = unmapMoves(sol, cubes[i].axes[a].rot);
-        if (verifyMoves(cubes[i].cube, moves) && (best[i] === null || moves.length < best[i].len)) {
-          best[i] = { moves, len: moves.length, axis: a };
-        }
+    for (let a = 0; a < 6; a++) {
+      if (cubes[i].views[a].cube === null) continue;
+      const r = solveView(cubes[i].views[a].cube, cubes[i].views[a].rot, MAX_TOTAL, PASS1_CAP, PASS1_P1);
+      used += r.nodes;
+      if (r.moves !== null && (best[i] === null || r.moves.length < best[i].len)) {
+        best[i] = { moves: r.moves, len: r.moves.length, view: a };
       }
     }
     if (best[i] === null) {
-      // Safety net: one long attempt on the identity axis.
-      const sol = solveCubeC(cubes[i].cube, MAX_TOTAL, 50000000, 18);
-      used += S.nodes;
-      if (sol !== null && verifyMoves(cubes[i].cube, sol)) best[i] = { moves: sol, len: sol.length, axis: 0 };
+      // Safety net: one long attempt on the identity view.
+      const r = solveView(cubes[i].cube, cubes[i].views[0].rot, MAX_TOTAL, 50000000, 18);
+      used += r.nodes;
+      if (r.moves !== null) best[i] = { moves: r.moves, len: r.moves.length, view: 0 };
     }
   }
-  // Pass 2: improve, round by round, caps escalating. Each (cube, axis,
+
+  // Pass 2: improve, round by round, caps escalating. Each (cube, view,
   // level, target) is tried at most once - the search is deterministic,
   // so a retry would reproduce the identical aborted search.
   const tried = new Set();
@@ -582,24 +640,21 @@ function main() {
         if (used >= TOTAL_BUDGET) break;
         if (best[i] === null || best[i].len <= 14) continue;
         const target = best[i].len - 1;
-        const axisOrder = [best[i].axis, 0, 1, 2].filter((v, k, arr) => arr.indexOf(v) === k);
-        for (const a of axisOrder) {
+        const viewOrder = [best[i].view, 0, 1, 2, 3, 4, 5].filter((v, k, arr) => arr.indexOf(v) === k);
+        for (const a of viewOrder) {
           if (used >= TOTAL_BUDGET) break;
           const key = `${i}:${a}:${level}:${target}`;
           if (tried.has(key)) continue;
           tried.add(key);
-          if (cubes[i].axes[a].cube === null) continue;
+          if (cubes[i].views[a].cube === null) continue;
           const cap = Math.min(CAPS[level], TOTAL_BUDGET - used);
           if (cap < 100000) break;
-          const sol = solveCubeC(cubes[i].axes[a].cube, target, cap, P2_P1);
-          used += S.nodes;
-          if (sol !== null) {
-            const moves = unmapMoves(sol, cubes[i].axes[a].rot);
-            if (verifyMoves(cubes[i].cube, moves) && moves.length < best[i].len) {
-              best[i] = { moves, len: moves.length, axis: a };
-              improved = true;
-              break;
-            }
+          const r = solveView(cubes[i].views[a].cube, cubes[i].views[a].rot, target, cap, P2_P1);
+          used += r.nodes;
+          if (r.moves !== null && r.moves.length < best[i].len) {
+            best[i] = { moves: r.moves, len: r.moves.length, view: a };
+            improved = true;
+            break;
           }
         }
       }

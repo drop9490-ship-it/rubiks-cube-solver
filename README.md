@@ -9,12 +9,17 @@ A Rubik's Cube solver built for make.fun's [Build the best Rubik's Cube solver, 
 An original implementation of Kociemba's two-phase algorithm: cubie model with
 twist/flip/slice coordinates in phase 1 and corner/edge permutation coordinates
 in phase 2, pruning tables built at runtime by BFS, and IDA\* search. The
-driver first finds a solution for every cube, then keeps searching for shorter
-solutions under a deterministic node budget (nodes counted, never the clock),
-so two runs produce byte-identical output.
+search core is compiled to WebAssembly (our own Rust code in `solver/`, same
+tables and search as the JS version) for speed, with an extra joint
+twist×flip pruning table. Every cube is solved in 6 views (3 axis pairs × 2
+flips) and with NISS (the inverse cube is solved too, its solution mapped
+back). The driver first finds a solution for every cube, then keeps searching
+for shorter solutions under a deterministic node budget (nodes counted, never
+the clock), so two runs produce byte-identical output.
 
-Practice set: **643,500** (house baseline two-phase 1.0.0: 565,000), average
-solution 19.9 moves. Runtime ~23 s for a set of 10 cubes, inside the 60 s wall.
+Practice set: **702,086** (house baseline two-phase 1.0.0: 565,000), average
+solution 18.8 moves. Runtime ~11 s for a set of 10 cubes in this VM
+(~35–45 s on the grader's slower CPU), inside the 60 s wall.
 
 ## Run it
 
