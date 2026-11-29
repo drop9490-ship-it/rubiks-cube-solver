@@ -1,0 +1,27 @@
+# rubiks-cube-solver
+
+[![make.fun · rubiks-cube-solver-01-run-20261129](https://make.fun/badge/rubiks-cube-solver-01-run-20261129.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129?utm_source=github&utm_medium=readme&utm_campaign=rubiks-cube-solver-01-run-20261129)
+[![rank](https://make.fun/badge/rubiks-cube-solver-01-run-20261129/drop9490-ship-it/rubiks-cube-solver/rank.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=rubiks-cube-solver-01-run-20261129)
+[![reward](https://make.fun/badge/rubiks-cube-solver-01-run-20261129/drop9490-ship-it/rubiks-cube-solver/reward.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129?utm_source=github&utm_medium=readme&utm_campaign=rubiks-cube-solver-01-run-20261129)
+
+A Rubik's Cube solver built for make.fun's [Build the best Rubik's Cube solver, 29 November 2026](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129) bounty ($175 in USDC).
+
+An original implementation of Kociemba's two-phase algorithm: cubie model with
+twist/flip/slice coordinates in phase 1 and corner/edge permutation coordinates
+in phase 2, pruning tables built at runtime by BFS, and IDA\* search. The
+driver first finds a solution for every cube, then keeps searching for shorter
+solutions under a deterministic node budget (nodes counted, never the clock),
+so two runs produce byte-identical output.
+
+Practice set: **643,500** (house baseline two-phase 1.0.0: 565,000), average
+solution 19.9 moves. Runtime ~23 s for a set of 10 cubes, inside the 60 s wall.
+
+## Run it
+
+```sh
+MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
+```
+
+Reads `/input/<id>/cube.txt` (54-letter Kociemba facelet strings) and writes
+`/output/<id>/solution.txt` (moves separated by spaces) for each cube.
+Node 22, no dependencies, no network.
