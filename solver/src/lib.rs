@@ -795,6 +795,36 @@ pub extern "C" fn nodes_used() -> u64 {
     unsafe { S_NODES }
 }
 
+/// Phase-1 (distance to G1) lower bound for a cube, from the joint
+/// twist x flip table. Used by the v4 driver to screen pre-moves.
+#[no_mangle]
+pub extern "C" fn h_phase1(in_ptr: *const u8) -> i32 {
+    unsafe {
+        let mut cube = Cubie::default();
+        for i in 0..8 {
+            cube.cp[i] = *in_ptr.add(i);
+            cube.co[i] = *in_ptr.add(8 + i);
+        }
+        for i in 0..12 {
+            cube.ep[i] = *in_ptr.add(16 + i);
+            cube.eo[i] = *in_ptr.add(28 + i);
+        }
+        let twist = twist_of(&cube.co);
+        let flip = flip_of(&cube.eo);
+        let slice = slice_of(&cube.ep);
+        let a = PRUN_TS[twist * 495 + slice] as i32;
+        let b = PRUN_FS[flip * 495 + slice] as i32;
+        let mut m = if a > b { a } else { b };
+        if USE_TF == 1 {
+            let c = PRUN_TF[twist * 2048 + flip] as i32;
+            if c > m {
+                m = c;
+            }
+        }
+        m
+    }
+}
+
 /// Solve one cube. Returns the solution length (0 = already solved),
 /// or -1 when the node budget runs out (or no solution within the limits).
 /// The solution moves (0..17) are written to the out buffer.

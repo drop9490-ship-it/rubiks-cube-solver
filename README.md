@@ -13,13 +13,17 @@ search core is compiled to WebAssembly (our own Rust code in `solver/`, same
 tables and search as the JS version) for speed, with an extra joint
 twist×flip pruning table. Every cube is solved in 6 views (3 axis pairs × 2
 flips) and with NISS (the inverse cube is solved too, its solution mapped
-back). The driver first finds a solution for every cube, then keeps searching
-for shorter solutions under a deterministic node budget (nodes counted, never
-the clock), so two runs produce byte-identical output.
+back). v4 adds a pre-move stage: short pre-moves (length ≤ 3) are screened
+across all 6 views by the phase-1 bound, and the best few get a real solve —
+a pre-move can unlock a much better G1 entry point, and the combined move
+sequence is simplified (same-face joins merge or cancel). The driver first
+finds a solution for every cube, then keeps searching for shorter solutions
+under a deterministic node budget (nodes counted, never the clock), so two
+runs produce byte-identical output.
 
-Practice set: **702,086** (house baseline two-phase 1.0.0: 565,000), average
-solution 18.8 moves. Runtime ~11 s for a set of 10 cubes in this VM
-(~35–45 s on the grader's slower CPU), inside the 60 s wall.
+Practice set: **727,974** (house baseline two-phase 1.0.0: 565,000), average
+solution 18.3 moves. Runtime ~18 s for a set of 10 cubes in this VM
+(~41 s on the grader's slower CPU), inside the 60 s wall.
 
 ## Run it
 

@@ -511,11 +511,17 @@ const PAR_EST = 15; // scrambles are 16-18 moves, so par is 14-16; 15 is the ord
 const MAX_TOTAL = 22;
 const PASS1_CAP = 2000000;
 const PASS1_P1 = 13;
-const P2_P1 = 17;
-// Grader CPU does ~8M nodes/s (v2: 300M nodes in 36.9s wall), so 350M
-// nodes + ~2s table init stays under ~45s of the 60s wall.
-const TOTAL_BUDGET = 350000000;
+const P2_P1 = 18;
+// Grader CPU does ~15M nodes/s (v3: 350M nodes in 22.7s wall), so 600M
+// nodes + ~2s table init stays under ~41s of the 60s wall (U40 margin).
+// 600M scores the same as 700M on practice (727,974) and fresh (736,275).
+const TOTAL_BUDGET = 600000000;
 const CAPS = [5000000, 15000000, 50000000];
+// v4 pre-moves: a short pre-move can unlock a much better G1 entry.
+// Budget is bounded separately so pass 2 keeps most of the nodes.
+const PRE_BUDGET = 100000000;
+const PRE_CAP = 5000000;
+const PRE_TOP = 2;
 
 function pointsOf(len, par) {
   if (len === null) return 0;
@@ -559,6 +565,82 @@ function wasmSolve(cube, total, cap, maxP1) {
   const moves = [];
   for (let i = 0; i < len; i++) moves.push(__mem[__OUT + i]);
   return { moves, nodes };
+}
+
+// Phase-1 lower bound (distance to G1) for pre-move screening.
+function wasmH(cube) {
+  for (let i = 0; i < 8; i++) { __mem[__IN + i] = cube.cp[i]; __mem[__IN + 8 + i] = cube.co[i]; }
+  for (let i = 0; i < 12; i++) { __mem[__IN + 16 + i] = cube.ep[i]; __mem[__IN + 28 + i] = cube.eo[i]; }
+  return __wasm.instance.exports.h_phase1(__IN);
+}
+
+// Apply a move sequence to a cubie, returning the new state.
+function applyMoves(cube, moves) {
+  const cp = cube.cp.slice(), co = cube.co.slice(), ep = cube.ep.slice(), eo = cube.eo.slice();
+  const tc = new Array(8), to = new Array(8), te = new Array(12), tn = new Array(12);
+  for (const m of moves) {
+    const mc = MOVE[m];
+    for (let i = 0; i < 8; i++) { tc[i] = cp[mc.cp[i]]; to[i] = (co[mc.cp[i]] + mc.co[i]) % 3; }
+    for (let i = 0; i < 12; i++) { te[i] = ep[mc.ep[i]]; tn[i] = (eo[mc.ep[i]] + mc.eo[i]) % 2; }
+    for (let i = 0; i < 8; i++) { cp[i] = tc[i]; co[i] = to[i]; }
+    for (let i = 0; i < 12; i++) { ep[i] = te[i]; eo[i] = tn[i]; }
+  }
+  return { cp, co, ep, eo };
+}
+
+// Merge adjacent same-face moves (U+U=U2, U+U'=cancel, ...). Only shrinks.
+function simplifyMoves(moves) {
+  const out = [];
+  for (const m of moves) {
+    if (out.length > 0 && (out[out.length - 1] / 3 | 0) === (m / 3 | 0)) {
+      const prev = out.pop();
+      const turns = ((prev % 3) + 1 + (m % 3) + 1) % 4;
+      if (turns !== 0) out.push((prev / 3 | 0) * 3 + (turns - 1));
+    } else {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
+// All pre-move sequences of length 1..3 with move pruning (no same face
+// twice in a row, no opposite-face-after-face in canonical order).
+function genPreMoves() {
+  const seqs = [];
+  for (let m = 0; m < 18; m++) seqs.push([m]);
+  for (let m = 0; m < 18; m++) {
+    for (let n = 0; n < 18; n++) {
+      const f = (m / 3) | 0, g = (n / 3) | 0;
+      if (g === f) continue;
+      if (OPP[g] === f && g < f) continue;
+      seqs.push([m, n]);
+      for (let o = 0; o < 18; o++) {
+        const h = (o / 3) | 0;
+        if (h === g) continue;
+        if (OPP[h] === g && h < g) continue;
+        seqs.push([m, n, o]);
+      }
+    }
+  }
+  return seqs;
+}
+
+// Solve one cube, direct + NISS, returning moves in the SAME frame as
+// the input cube (view frame). Used by the pre-move stage, which must
+// combine the pre-move and the solution in one frame before mapping back.
+function solveFrame(cube, total, cap, maxP1) {
+  let best = null;
+  const direct = wasmSolve(cube, total, cap, maxP1);
+  let nodes = direct.nodes;
+  if (direct.moves !== null && verifyMoves(cube, direct.moves)) best = direct.moves;
+  const inv = inverseCubie(cube);
+  const invSol = wasmSolve(inv, total, cap, maxP1);
+  nodes += invSol.nodes;
+  if (invSol.moves !== null) {
+    const mapped = invSol.moves.slice().reverse().map(invMove);
+    if (verifyMoves(cube, mapped) && (best === null || mapped.length < best.length)) best = mapped;
+  }
+  return { moves: best, nodes };
 }
 
 // Solve one cube in one view, direct + NISS; returns the shorter verified
@@ -618,6 +700,53 @@ async function main() {
       const r = solveView(cubes[i].cube, cubes[i].views[0].rot, MAX_TOTAL, 50000000, 18);
       used += r.nodes;
       if (r.moves !== null) best[i] = { moves: r.moves, len: r.moves.length, view: 0 };
+    }
+  }
+
+  // v4 pre-move stage: try short pre-moves on every view of each cube.
+  // A pre-move P turns the cube into P(C); a solution S for P(C) gives
+  // P ++ S for C (simplified, so same-face joins can only shorten it).
+  // Pre-moves are screened by the phase-1 bound (cheap) across all views;
+  // only the best few get a real solve. Bounded by PRE_BUDGET, skipped
+  // with NO_PRE=1.
+  if (!process.env.NO_PRE) {
+    const preSeqs = genPreMoves();
+    let preUsed = 0;
+    for (let i = 0; i < cubes.length && preUsed < PRE_BUDGET; i++) {
+      if (best[i] === null || best[i].len <= 16) continue;
+      const scored = [];
+      for (let a = 0; a < 6; a++) {
+        const vcube = cubes[i].views[a].cube;
+        if (vcube === null) continue;
+        for (const seq of preSeqs) {
+          const pc = applyMoves(vcube, seq);
+          scored.push({ view: a, seq, h: wasmH(pc) });
+        }
+      }
+      scored.sort((x, y) => x.h - y.h || x.seq.length - y.seq.length);
+      const seen = new Set();
+      let triedPre = 0;
+      for (const cand of scored) {
+        if (triedPre >= PRE_TOP || preUsed >= PRE_BUDGET) break;
+        const key = cand.view + ':' + cand.seq.join(',');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        triedPre++;
+        const target = best[i].len - 1 - cand.seq.length;
+        if (target < 1) continue;
+        const vcube = cubes[i].views[cand.view].cube;
+        const pc = applyMoves(vcube, cand.seq);
+        const cap = Math.min(PRE_CAP, PRE_BUDGET - preUsed);
+        const r = solveFrame(pc, target, cap, P2_P1);
+        preUsed += r.nodes;
+        used += r.nodes;
+        if (r.moves !== null) {
+          const full = simplifyMoves(cand.seq.concat(r.moves));
+          if (verifyMoves(vcube, full) && full.length < best[i].len) {
+            best[i] = { moves: unmapMoves(full, cubes[i].views[cand.view].rot), len: full.length, view: cand.view };
+          }
+        }
+      }
     }
   }
 
